@@ -2,7 +2,7 @@
 
 A small .NET 10 isolated-worker Azure Functions example that sends a plain-text email using Amazon SES API v2. The function uses a managed identity to get a Microsoft Entra access token, exchanges it for short-lived AWS STS credentials and calls SES. No permanent AWS access keys or Entra client secrets are used for the outbound AWS flow.
 
-**Status:** Reference implementation; build, dependency audit and live integration tests are required before publication or deployment. This is a low-volume example, not a production-ready email gateway.
+**Status:** Low-volume reference implementation. [GitHub Actions builds the sample and reports dependency advisories](https://github.com/asfritecx/azure-functions-ses-oidc/actions/workflows/build.yml). End-to-end verification from the deployed Azure Function through AWS STS and SES is pending.
 
 ## Architecture
 
@@ -27,8 +27,8 @@ AWS IAM trusts the tenant-specific Entra v2.0 issuer, managed identity client ID
 
 ## Prerequisites
 
-- .NET 10 SDK, Azure Functions Core Tools v4, Azure CLI, AWS CLI.
-- Azure Functions v4 on a hosting plan that supports .NET 10 isolated (e.g. Linux Flex Consumption or Premium, or a supported Windows plan).
+- .NET 10 SDK, Azure Functions Core Tools v4, Azure CLI, and AWS CLI. The policy generators also require Python 3.8 or later.
+- Azure Functions v4 on a hosting plan that supports .NET 10 isolated. For a new Linux consumption-based app, choose Flex Consumption. [Azure Functions runtime support](https://learn.microsoft.com/en-us/azure/azure-functions/supported-languages)
 - Permissions to create Entra application registrations/service principals and configure IAM/SES. Use an administrative setup identity, not the runtime role.
 - Amazon SES verified sender/domain in the selected region. In the sandbox, verify test recipients as well, or use the mailbox simulator if included in the allowlists. Request production access before real unverified-recipient traffic.
 
@@ -64,7 +64,13 @@ For an existing v1 deployment, use a separate dedicated v2 resource app and test
 
 Configure SES first: verify your sending domain, enable DKIM and configure SPF/custom MAIL FROM and DMARC as appropriate. Use the same region in the policy and application.
 
-Create the OIDC provider for the tenant-specific v2.0 issuer. AWS uses the token’s `azp` as the provider audience when present. The trust policy also checks the original token audience with `:oaud` and pins the subject with `:sub`. [AWS claim mapping](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html)
+Create the OIDC provider for the tenant-specific v2.0 issuer. Set the provider audience to the managed identity's verified `azp`. The role's trust policy checks the following claims. [AWS claim mapping](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html)
+
+| IAM trust condition suffix | Entra v2.0 token claim | Expected value |
+|---|---|---|
+| `:aud` | `azp` | Managed identity's client ID |
+| `:oaud` | `aud` | Resource app's bare application (client) ID |
+| `:sub` | `sub` | Exact subject from the token issued to the intended workload |
 
 ```bash
 read -rp 'Managed identity client ID (verified azp): ' MI_CLIENT_ID
@@ -84,7 +90,7 @@ Generate both IAM policies from the repository root (Python 3.8+ required).
 
 Both scripts prompt for the AWS account, Entra tenant and application IDs, verified managed identity `azp` and `sub`, SES region, identity, sender and comma-separated recipient allowlist. Each run regenerates `infra/trust-policy.json` and `infra/ses-policy.json` from the tracked examples, replacing any manual edits to the generated files. Review both outputs before running the AWS commands below. Keep the sender and recipients aligned with the Function App settings.
 
-If using a configuration set, add its ARN as needed. Sandbox identity checks can also require adjustment for verified recipient identities; don't grant broad SES access just to bypass errors.
+The sample SES policy permits `ses:SendEmail` for the configured sending identity and limits the sender and recipients. In the SES sandbox, choose a verified recipient or a mailbox simulator address and include it in both the Function and IAM allowlists. [SES permissions](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html) · [SES sandbox restrictions](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)
 
 From the repository root:
 
@@ -103,7 +109,7 @@ Add these application settings to the Function App (do not use an AWS access key
 | Setting | Value |
 |---|---|
 | `SES_ROLE_ARN` | IAM role ARN |
-| `SES_AUDIENCE` | `api://<application-id>` |
+| `SES_AUDIENCE` | Resource app's Application ID URI, `api://<application-id>`. The Function appends `/.default` when requesting a token. |
 | `SES_REGION` | Region with the SES identity, e.g. `ap-southeast-1` |
 | `SES_FROM_ADDRESS` | Fixed verified sender |
 | `SES_ALLOWED_RECIPIENTS` | Comma-separated approved addresses |
@@ -155,7 +161,8 @@ Expected response (illustrative): HTTP 202 and `{"status":"accepted","messageId"
 | More than 16 KiB JSON | 413 |
 | Recipient not in app allowlist | 403 |
 | Allowlisted app recipient removed from IAM allowlist | 502; SES denial (test only) |
-| Managed identity with wrong subject or audience | 502; STS denies or Entra token acquisition fails |
+| Unassigned managed identity requests a fresh token for the resource app | Entra denies issuance when **Assignment required** is enabled |
+| STS receives a token whose client, audience, or subject differs from the trust policy | STS denies role assumption. The Function returns 502 if STS rejects its token. |
 | Correct identity, sender and recipient | 202 with MessageId; verify delivery |
 | Easy Auth enabled, missing or unauthorized caller token | Rejected at authentication/authorization boundary |
 
@@ -169,7 +176,7 @@ No live cloud tests are automated by this repository. The GitHub workflow builds
 - SES SDK retries disabled to reduce duplicates on uncertain outcomes. Caller retries can still create duplicates. Add an idempotency store/queue and a documented retry policy for production.
 - No access token, AWS credential, body, recipient or raw exception is logged by the application. Review host, SDK, platform and proxy telemetry settings separately.
 - Never grant the runtime identity broad Azure administration or AWS permissions. Keep outbound token audience dedicated and pin trust to the specific workload.
-- License not yet selected. Add the licence of your choice (MIT recommended for a public reusable sample) before publishing.
+- The repository currently has no license file.
 
 ## References
 
