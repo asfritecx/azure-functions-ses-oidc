@@ -50,11 +50,15 @@ az ad sp create --id "$APP_ID"
 az ad app show --id "$APP_ID" --query api.requestedAccessTokenVersion -o json
 ```
 
-The last command should return `2`. The resource app selects the access-token version. The Function continues requesting `api://<application-id>/.default`. Inspect a fresh token locally on the intended workload without logging or sharing it. Confirm `ver` is `2.0`, `iss` matches the provider URL below, `aud` is the resource app’s bare client ID, and `azp` is the managed identity’s client ID. Record the exact `sub` from that token for the trust policy.
+The last command should return `2`. Keep this resource app dedicated to AWS federation and separate from the Function's inbound HTTP authentication.
+
+1. In the resource app registration, create an app role with the value `AwsFederation.Access` and **Applications** as the allowed member type. Assign it directly to the Function App's managed identity. [Microsoft's managed identity app role guide](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/assign-app-role-managed-identity-azure-cli)
+2. In the resource app's **Enterprise applications** entry, open **Properties** and set **Assignment required?** to **Yes**. This blocks unassigned applications from getting new app-only tokens for the resource. [Microsoft's app-only token guidance](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow#controlling-tokens-without-the-roles-claim)
+3. On the intended workload, inspect a fresh token locally without logging or sharing it. Confirm `ver` is `2.0`, `iss` matches the provider URL below, `aud` is the resource app's bare client ID, `azp` is the managed identity's client ID, and `roles` contains `AwsFederation.Access`. Record the exact `sub` for the trust policy. Azure caches managed identity tokens, so changes to assignments can take time to appear. [Microsoft's managed identity token caching guidance](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/managed-identities-faq#are-managed-identities-tokens-cached)
+
+The Function requests `api://<application-id>/.default` using its managed identity. `/.default` targets the named resource and lets Entra resolve application permissions already granted for that resource. AWS STS independently checks the issuer, audience, client and subject in the trust policy. The AWS role's permissions policy controls what the resulting session can do in SES. [Microsoft's `/.default` guidance](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc#client-credentials-grant-flow-and-default)
 
 For an existing v1 deployment, use a separate dedicated v2 resource app and test role to verify STS and an SES send before switching the Function settings. Keep the old configuration available for rollback.
-
-For defence in depth, define an application role `AwsFederation.Access` with Applications as the member type, assign it directly to the Function App's managed identity, and enable **Assignment required?** in the dedicated resource enterprise application. See [Microsoft's assignment guide](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/assign-app-role-managed-identity-powershell). Allow for managed identity token caching and propagation. This is separate from the app's inbound HTTP authentication.
 
 ## 2. AWS trust and permissions
 
