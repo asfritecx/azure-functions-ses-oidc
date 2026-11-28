@@ -65,7 +65,16 @@ aws iam create-open-id-connect-provider \
 
 If the issuer is already registered in the account, reuse it and add this audience with `aws iam add-client-id-to-open-id-connect-provider`. Use the provider ARN returned by AWS. Do not replace another application's provider or audience.
 
-Copy the example JSON files in `infra/` to `trust-policy.json` and `ses-policy.json`. Replace placeholders in both, pin the actual `sub` from the intended identity, and update the domain, sender and recipient allowlist. Keep these aligned with the Function App settings. If using a configuration set, add its ARN as needed. Sandbox identity checks can also require adjustment for verified recipient identities; don't grant broad SES access just to bypass errors.
+Generate both IAM policies from the repository root (Python 3.8+ required).
+
+| Shell | Command |
+|---|---|
+| Bash | `bash infra/scripts/update-policies.sh` |
+| Windows Command Prompt | `infra\scripts\update-policies.bat` |
+
+Both scripts prompt for the AWS account, Entra tenant and application IDs, verified managed identity `sub`, SES region, identity, sender and comma-separated recipient allowlist. Each run regenerates `infra/trust-policy.json` and `infra/ses-policy.json` from the tracked examples, replacing any manual edits to the generated files. Review both outputs before running the AWS commands below. Keep the sender and recipients aligned with the Function App settings.
+
+If using a configuration set, add its ARN as needed. Sandbox identity checks can also require adjustment for verified recipient identities; don't grant broad SES access just to bypass errors.
 
 From the repository root:
 
