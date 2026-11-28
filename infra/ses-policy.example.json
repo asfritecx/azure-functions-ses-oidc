@@ -1,0 +1,21 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ses:SendEmail",
+      "Resource": "arn:aws:ses:<region>:<account-id>:identity/example.com",
+      "Condition": {
+        "StringEqualsIgnoreCase": {
+          "ses:FromAddress": "donotreply@example.com"
+        },
+        "ForAllValues:StringEqualsIgnoreCase": {
+          "ses:Recipients": ["alerts@example.com", "operations@example.com"]
+        },
+        "Null": {
+          "ses:Recipients": "false"
+        }
+      }
+    }
+  ]
+}

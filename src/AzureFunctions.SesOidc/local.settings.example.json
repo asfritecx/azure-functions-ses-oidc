@@ -1,0 +1,13 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "dotnet-isolated",
+    "SES_ROLE_ARN": "arn:aws:iam::123456789012:role/azure-ses-sender",
+    "SES_AUDIENCE": "api://00000000-0000-0000-0000-000000000000",
+    "SES_REGION": "ap-southeast-1",
+    "SES_FROM_ADDRESS": "donotreply@example.com",
+    "SES_ALLOWED_RECIPIENTS": "alerts@example.com,operations@example.com",
+    "SES_MANAGED_IDENTITY_CLIENT_ID": ""
+  }
+}
