@@ -13,7 +13,7 @@ sequenceDiagram
     participant E as Entra ID
     participant S as AWS STS / IAM
     participant M as Amazon SES
-    C->>F: POST /api/email (function key; optionally Entra token)
+    C->>F: POST /api/email (function key and optional Entra token)
     F->>E: Managed identity token for dedicated audience
     E-->>F: Signed access token (JWT)
     F->>S: AssumeRoleWithWebIdentity
