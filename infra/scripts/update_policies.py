@@ -23,6 +23,7 @@ def main():
     account = ask("AWS account ID (12 digits)", r"[0-9]{12}")
     tenant = ask("Entra tenant ID", GUID)
     app = ask("Audience application ID (GUID)", GUID)
+    client = ask("Managed identity client ID (verified azp)", GUID)
     subject = ask("Verified managed identity sub claim", r"[A-Za-z0-9_+=./-]+")
     region = ask("SES region", r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+")
     identity = ask("SES verified domain or email identity", DOMAIN + "|" + EMAIL)
@@ -33,7 +34,7 @@ def main():
 
     trust_text = (INFRA / "trust-policy.example.json").read_text(encoding="utf-8")
     for token, value in (("<account-id>", account), ("<tenant-id>", tenant),
-                         ("<application-id>", app), ("<managed-identity-subject>", subject)):
+                         ("<application-id>", app), ("<managed-identity-client-id>", client), ("<managed-identity-subject>", subject)):
         trust_text = trust_text.replace(token, value)
     trust = json.loads(trust_text)
     ses = json.loads((INFRA / "ses-policy.example.json").read_text(encoding="utf-8"))

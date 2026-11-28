@@ -23,7 +23,7 @@ sequenceDiagram
     F-->>C: 202 Accepted
 ```
 
-AWS IAM trusts the Entra v1 issuer, audience and specific subject. The STS request is authenticated by the Entra token; SES requests use temporary AWS credentials and AWS Signature Version 4. The caller's HTTP credentials are unrelated to the outbound federation token.
+AWS IAM trusts the tenant-specific Entra v2.0 issuer, managed identity client ID, resource application ID and subject. The STS request is authenticated by the Entra token; SES requests use temporary AWS credentials and AWS Signature Version 4. The caller's HTTP credentials are unrelated to the outbound federation token.
 
 ## Prerequisites
 
@@ -43,11 +43,16 @@ TENANT_ID=$(az account show --query tenantId -o tsv)
 APP_ID=$(az ad app create --display-name ses-aws-federation \
   --sign-in-audience AzureADMyOrg --query appId -o tsv)
 az ad app update --id "$APP_ID" --identifier-uris "api://$APP_ID"
+APP_OBJECT_ID=$(az ad app show --id "$APP_ID" --query id -o tsv)
+az rest --method PATCH --url "https://graph.microsoft.com/v1.0/applications/$APP_OBJECT_ID" \
+  --body '{"api":{"requestedAccessTokenVersion":2}}'
 az ad sp create --id "$APP_ID"
 az ad app show --id "$APP_ID" --query api.requestedAccessTokenVersion -o json
 ```
 
-The last result should be null or 1 (v1 token format). If the service principal already exists, reuse it. Do not create a client secret, certificate, redirect URI or unrelated API permissions. Verify the actual token's issuer, audience, subject and version from the intended workload using local, controlled inspection; never print the token or paste it into a website. AWS's documented v1 managed identity scenario uses the identity's principal ID for `sub`, but verify that claim rather than assuming it equals `oid` universally.
+The last command should return `2`. The resource app selects the access-token version. The Function continues requesting `api://<application-id>/.default`. Inspect a fresh token locally on the intended workload without logging or sharing it. Confirm `ver` is `2.0`, `iss` matches the provider URL below, `aud` is the resource app’s bare client ID, and `azp` is the managed identity’s client ID. Record the exact `sub` from that token for the trust policy.
+
+For an existing v1 deployment, use a separate dedicated v2 resource app and test role to verify STS and an SES send before switching the Function settings. Keep the old configuration available for rollback.
 
 For defence in depth, define an application role `AwsFederation.Access` with Applications as the member type, assign it directly to the Function App's managed identity, and enable **Assignment required?** in the dedicated resource enterprise application. See [Microsoft's assignment guide](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/assign-app-role-managed-identity-powershell). Allow for managed identity token caching and propagation. This is separate from the app's inbound HTTP authentication.
 
@@ -55,12 +60,13 @@ For defence in depth, define an application role `AwsFederation.Access` with App
 
 Configure SES first: verify your sending domain, enable DKIM and configure SPF/custom MAIL FROM and DMARC as appropriate. Use the same region in the policy and application.
 
-Create the OIDC provider for the exact v1 issuer (including trailing slash):
+Create the OIDC provider for the tenant-specific v2.0 issuer. AWS uses the token’s `azp` as the provider audience when present. The trust policy also checks the original token audience with `:oaud` and pins the subject with `:sub`. [AWS claim mapping](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html)
 
 ```bash
+read -rp 'Managed identity client ID (verified azp): ' MI_CLIENT_ID
 aws iam create-open-id-connect-provider \
-  --url "https://sts.windows.net/$TENANT_ID/" \
-  --client-id-list "api://$APP_ID"
+  --url "https://login.microsoftonline.com/$TENANT_ID/v2.0" \
+  --client-id-list "$MI_CLIENT_ID"
 ```
 
 If the issuer is already registered in the account, reuse it and add this audience with `aws iam add-client-id-to-open-id-connect-provider`. Use the provider ARN returned by AWS. Do not replace another application's provider or audience.
@@ -72,7 +78,7 @@ Generate both IAM policies from the repository root (Python 3.8+ required).
 | Bash | `bash infra/scripts/update-policies.sh` |
 | Windows Command Prompt | `infra\scripts\update-policies.bat` |
 
-Both scripts prompt for the AWS account, Entra tenant and application IDs, verified managed identity `sub`, SES region, identity, sender and comma-separated recipient allowlist. Each run regenerates `infra/trust-policy.json` and `infra/ses-policy.json` from the tracked examples, replacing any manual edits to the generated files. Review both outputs before running the AWS commands below. Keep the sender and recipients aligned with the Function App settings.
+Both scripts prompt for the AWS account, Entra tenant and application IDs, verified managed identity `azp` and `sub`, SES region, identity, sender and comma-separated recipient allowlist. Each run regenerates `infra/trust-policy.json` and `infra/ses-policy.json` from the tracked examples, replacing any manual edits to the generated files. Review both outputs before running the AWS commands below. Keep the sender and recipients aligned with the Function App settings.
 
 If using a configuration set, add its ARN as needed. Sandbox identity checks can also require adjustment for verified recipient identities; don't grant broad SES access just to bypass errors.
 

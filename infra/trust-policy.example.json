@@ -4,13 +4,14 @@
     {
       "Effect": "Allow",
       "Principal": {
-        "Federated": "arn:aws:iam::<account-id>:oidc-provider/sts.windows.net/<tenant-id>/"
+        "Federated": "arn:aws:iam::<account-id>:oidc-provider/login.microsoftonline.com/<tenant-id>/v2.0"
       },
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
-          "sts.windows.net/<tenant-id>/:aud": "api://<application-id>",
-          "sts.windows.net/<tenant-id>/:sub": "<managed-identity-subject>"
+          "login.microsoftonline.com/<tenant-id>/v2.0:aud": "<managed-identity-client-id>",
+          "login.microsoftonline.com/<tenant-id>/v2.0:oaud": "<application-id>",
+          "login.microsoftonline.com/<tenant-id>/v2.0:sub": "<managed-identity-subject>"
         }
       }
     }
