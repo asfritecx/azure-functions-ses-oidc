@@ -365,11 +365,16 @@ Failed sends return 502 to the caller. The Function logs the exception type and,
 
 | Logged | Likely cause |
 |---|---|
-| `Managed identity token acquisition failed` | Managed identity not enabled, wrong `SES_MANAGED_IDENTITY_CLIENT_ID`, wrong `SES_AUDIENCE`, or **Assignment required** is on and the identity lacks the app role |
+| `Managed identity token acquisition failed` | Managed identity not enabled, missing or wrong `SES_MANAGED_IDENTITY_CLIENT_ID` for a user-assigned identity, wrong `SES_AUDIENCE`, or **Assignment required** is on and the identity lacks the app role |
 | STS exception, error code `InvalidIdentityToken` | No IAM OIDC provider for the exact v2.0 issuer, or the provider's audience list lacks the managed identity's client ID (`azp`) |
 | STS exception, error code `AccessDenied` | Trust policy mismatch on `:aud`, `:oaud` or `:sub` (often two IDs swapped: compare `infra/trust-policy.json` with [section 2](#values-from-section-1)), or the wrong `SES_ROLE_ARN` |
 | SES exception, error code `MessageRejected` | Sender not verified, or recipient not verified while in the sandbox |
 | SES exception, error code `AccessDeniedException` | Role policy sender, recipient or `Resource` mismatch. `Resource` must also list the sending identity's [default configuration set](#generate-the-policies), if it has one, and in the sandbox each recipient's identity. |
+
+Two causes are easy to miss, because setup completes without an error and only the send fails:
+
+- **User-assigned identity without `SES_MANAGED_IDENTITY_CLIENT_ID`.** The Function then requests a system-assigned token, which fails when the app has only a user-assigned identity. The caller gets 502 `Email service unavailable.` and the log shows `Managed identity token acquisition failed`. Set the app setting to the identity's client ID, as in [section 3](#3-configure-and-deploy).
+- **Default configuration set missing from the SES policy.** If the sending identity has a default configuration set, SES also authorizes the send against it, so a policy that lists only the identity fails every send. The caller gets 502 `Email service request failed.` and the log shows error code `AccessDeniedException`. Rerun the generator with the configuration set's name and update the role policy, as in [Generate the policies](#generate-the-policies), or remove the default configuration set from the identity if you don't use it.
 
 Errors while running the section 1 setup commands:
 
