@@ -2,7 +2,7 @@
 
 A small .NET 10 isolated-worker Azure Functions example that sends a plain-text email using Amazon SES API v2. The function uses a managed identity to get a Microsoft Entra access token, exchanges it for short-lived AWS STS credentials and calls SES. No permanent AWS access keys or Entra client secrets are used for the outbound AWS flow.
 
-**Status:** Low-volume reference implementation. [GitHub Actions builds the sample, runs the unit tests and reports dependency advisories](https://github.com/asfritecx/azure-functions-ses-oidc/actions/workflows/build.yml). End-to-end verification from the deployed Azure Function through AWS STS and SES is pending.
+**Status:** Low-volume reference implementation. [GitHub Actions builds the sample, runs the unit tests and reports dependency advisories](https://github.com/asfritecx/azure-functions-ses-oidc/actions/workflows/build.yml). The flow was verified end to end in December 2026, from a deployed Azure Function through AWS STS and SES, using a user-assigned managed identity and an SES account with production access. The system-assigned identity and SES sandbox paths were not part of that test.
 
 ## Architecture
 
