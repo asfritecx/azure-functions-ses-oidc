@@ -34,48 +34,101 @@ AWS IAM trusts the tenant-specific Entra v2.0 issuer, managed identity client ID
 
 ## 1. Azure identity and token audience
 
-Create a new Function App and enable its system-assigned managed identity under Identity. Alternatively attach a user-assigned identity. You need the identity's principal (object) ID and its client ID. The portal's Identity page shows only the object ID for a system-assigned identity, so read both with the Azure CLI.
+The Function gets its Entra token from a managed identity. A system-assigned or a user-assigned identity both work. Pick one and use its IDs wherever this guide asks for the managed identity.
 
-Run the following with Bash after `az login` and selecting the correct tenant/subscription. Keep the same shell open for the rest of this section.
+| | System-assigned | User-assigned |
+|---|---|---|
+| Enable it | Function App > **Identity** > **System assigned** > **On** | Create the identity, then Function App > **Identity** > **User assigned** > **Add** |
+| `SES_MANAGED_IDENTITY_CLIENT_ID` app setting | Omit | Required: the identity's client ID. Without it the Function requests a system-assigned identity token. |
+| Lifetime | Deleted with the Function App. A replacement app gets new IDs, so the app role assignment, AWS OIDC provider audience and trust policy must be redone. | Independent of the Function App. Keep it dedicated to this Function App: any resource it is attached to can request the federation token and assume the AWS role. Limit who holds **Managed Identity Operator** or broader rights on it. |
+
+Run the following in Bash: Azure Cloud Shell, or a local shell after `az login` with the correct tenant and subscription selected. The blocks share shell variables, so keep the same shell open for this section. Cloud Shell clears them when the session ends after 20 minutes without activity. Every block is safe to re-run, so if that happens, run the blocks again from the top. A command whose variable is empty stops with `parameter null or not set` instead of calling Azure with a blank value.
 
 ```bash
-read -rp 'Resource group: ' RESOURCE_GROUP
+read -rp 'Function App resource group: ' RESOURCE_GROUP
 read -rp 'Function App name: ' FUNCTION_APP
 TENANT_ID=$(az account show --query tenantId -o tsv)
-MI_PRINCIPAL_ID=$(az functionapp identity show --resource-group "$RESOURCE_GROUP" \
-  --name "$FUNCTION_APP" --query principalId -o tsv)
-MI_CLIENT_ID=$(az ad sp show --id "$MI_PRINCIPAL_ID" --query appId -o tsv)
-echo "Tenant: $TENANT_ID  Principal: $MI_PRINCIPAL_ID  Client: $MI_CLIENT_ID"
 ```
 
-For a user-assigned identity, set both values from `az identity show --resource-group <group> --name <identity> --query "{principalId:principalId, clientId:clientId}"` instead.
+Then set the identity's principal (object) ID and client ID with **one** of the next two blocks.
 
-In the Function App tenant, create a dedicated, single-tenant resource app registration:
+**System-assigned identity.** The portal's Identity page shows only the object ID, so the client ID is read from Entra:
+
+```bash
+MI_PRINCIPAL_ID=$(az functionapp identity show --resource-group "${RESOURCE_GROUP:?}" \
+  --name "${FUNCTION_APP:?}" --query principalId -o tsv)
+MI_CLIENT_ID=$(az ad sp show --id "${MI_PRINCIPAL_ID:?No system-assigned identity on this app}" \
+  --query appId -o tsv)
+```
+
+**User-assigned identity.** The identity's Overview page in the portal also shows both IDs. The last command confirms the identity is attached to the Function App:
+
+```bash
+read -rp 'Identity resource group: ' IDENTITY_RG
+read -rp 'Identity name: ' IDENTITY_NAME
+MI_RESOURCE_ID=$(az identity show --resource-group "${IDENTITY_RG:?}" \
+  --name "${IDENTITY_NAME:?}" --query id -o tsv)
+MI_PRINCIPAL_ID=$(az identity show --resource-group "$IDENTITY_RG" \
+  --name "$IDENTITY_NAME" --query principalId -o tsv)
+MI_CLIENT_ID=$(az identity show --resource-group "$IDENTITY_RG" \
+  --name "$IDENTITY_NAME" --query clientId -o tsv)
+if az functionapp identity show --resource-group "${RESOURCE_GROUP:?}" --name "${FUNCTION_APP:?}" \
+    --query userAssignedIdentities -o json | grep -qiF "${MI_RESOURCE_ID:?}"; then
+  echo "OK: $IDENTITY_NAME is attached to $FUNCTION_APP."
+else
+  echo "ERROR: attach $IDENTITY_NAME to $FUNCTION_APP under Identity > User assigned." >&2
+fi
+```
+
+Check the values and record them for sections 2 and 3:
+
+```bash
+echo "Tenant: ${TENANT_ID:?}  Principal: ${MI_PRINCIPAL_ID:?}  Client: ${MI_CLIENT_ID:?}"
+```
+
+In the Function App tenant, create a dedicated, single-tenant resource app registration that issues v2.0 access tokens, and its service principal:
 
 ```bash
 APP_ID=$(az ad app create --display-name ses-aws-federation \
   --sign-in-audience AzureADMyOrg --query appId -o tsv)
-az ad app update --id "$APP_ID" --identifier-uris "api://$APP_ID"
-APP_OBJECT_ID=$(az ad app show --id "$APP_ID" --query id -o tsv)
-az rest --method PATCH --url "https://graph.microsoft.com/v1.0/applications/$APP_OBJECT_ID" \
-  --body '{"api":{"requestedAccessTokenVersion":2}}'
-az ad sp create --id "$APP_ID"
-az ad app show --id "$APP_ID" --query api.requestedAccessTokenVersion -o json
+az ad app update --id "${APP_ID:?}" --identifier-uris "api://$APP_ID" \
+  --requested-access-token-version 2
+RESOURCE_SP_ID=$(az ad sp show --id "${APP_ID:?}" --query id -o tsv 2>/dev/null ||
+  az ad sp create --id "$APP_ID" --query id -o tsv)
+az ad app show --id "${APP_ID:?}" -o json \
+  --query "{appId:appId, identifierUris:identifierUris, tokenVersion:api.requestedAccessTokenVersion}"
 ```
 
-The last command should return `2`. Keep this resource app dedicated to AWS federation and separate from the Function's inbound HTTP authentication.
+The last command should show `tokenVersion` `2` and `identifierUris` `["api://<appId>"]`. If an app named `ses-aws-federation` already exists, for example from an earlier attempt, `az ad app create` reuses it and prints `Found an existing application instance`. If `az ad sp create` reports that the application does not exist, wait a minute for Entra replication and run the block again. Keep this resource app dedicated to AWS federation and separate from the Function's inbound HTTP authentication.
 
-Next, add the app role, assign it to the managed identity and require assignment. Run this once, on the new resource app: `--app-roles` replaces the app's existing roles.
+Next, add the app role, assign it to the managed identity and require assignment. `--app-roles` replaces all of the app's roles, so the block sets it only when the role is missing; the Azure CLI generates the role ID.
 
 ```bash
-ROLE_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
-az ad app update --id "$APP_ID" --app-roles "$(printf '[{"allowedMemberTypes":["Application"],"description":"Request tokens for AWS SES federation.","displayName":"AwsFederation.Access","id":"%s","isEnabled":true,"value":"AwsFederation.Access"}]' "$ROLE_ID")"
-RESOURCE_SP_ID=$(az ad sp show --id "$APP_ID" --query id -o tsv)
-az rest --method POST \
-  --url "https://graph.microsoft.com/v1.0/servicePrincipals/$MI_PRINCIPAL_ID/appRoleAssignments" \
-  --body "$(printf '{"principalId":"%s","resourceId":"%s","appRoleId":"%s"}' "$MI_PRINCIPAL_ID" "$RESOURCE_SP_ID" "$ROLE_ID")"
-az ad sp update --id "$APP_ID" --set appRoleAssignmentRequired=true
+ROLE_QUERY="appRoles[?value=='AwsFederation.Access'].id | [0]"
+ROLE_ID=$(az ad app show --id "${APP_ID:?}" --query "$ROLE_QUERY" -o tsv)
+if [ -z "$ROLE_ID" ]; then
+  az ad app update --id "${APP_ID:?}" --app-roles '[{"allowedMemberTypes":["Application"],"description":"Request tokens for AWS SES federation.","displayName":"AwsFederation.Access","isEnabled":true,"value":"AwsFederation.Access"}]'
+  ROLE_ID=$(az ad app show --id "$APP_ID" --query "$ROLE_QUERY" -o tsv)
+fi
+ASSIGNMENTS_URL="https://graph.microsoft.com/v1.0/servicePrincipals/${MI_PRINCIPAL_ID:?}/appRoleAssignments"
+ASSIGNMENT_ID=$(az rest --method GET --url "$ASSIGNMENTS_URL" \
+  --query "value[?appRoleId=='${ROLE_ID:?}'].id | [0]" -o tsv)
+if [ -z "$ASSIGNMENT_ID" ]; then
+  az rest --method POST --url "${ASSIGNMENTS_URL:?}" \
+    --body "{\"principalId\":\"${MI_PRINCIPAL_ID:?}\",\"resourceId\":\"${RESOURCE_SP_ID:?}\",\"appRoleId\":\"${ROLE_ID:?}\"}"
+fi
+az ad sp update --id "${APP_ID:?}" --set appRoleAssignmentRequired=true
 ```
+
+If the POST reports `Permission being assigned was not found on application`, the new role has not replicated yet: wait a minute and run the block again. Confirm the result:
+
+```bash
+az rest --method GET --url "${ASSIGNMENTS_URL:?}" -o table \
+  --query "value[?appRoleId=='${ROLE_ID:?}'].{resource:resourceDisplayName, appRoleId:appRoleId}"
+az ad sp show --id "${APP_ID:?}" --query appRoleAssignmentRequired -o tsv
+```
+
+The first command should list one `ses-aws-federation` row and the second should print `true`.
 
 1. The app role `AwsFederation.Access` allows only **Applications** as members and is assigned directly to the Function App's managed identity. [Microsoft's managed identity app role guide](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/assign-app-role-managed-identity-azure-cli)
 2. `appRoleAssignmentRequired=true` is the **Assignment required?** setting on the resource app's **Enterprise applications** entry. It blocks unassigned applications from getting new app-only tokens for the resource. [Microsoft's app-only token guidance](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow#controlling-tokens-without-the-roles-claim)
@@ -143,7 +196,7 @@ Add these application settings to the Function App (do not use an AWS access key
 | `SES_REGION` | Region code with the SES identity, e.g. `ap-southeast-1`. The Function refuses to start with a malformed code. |
 | `SES_FROM_ADDRESS` | Fixed verified sender |
 | `SES_ALLOWED_RECIPIENTS` | Comma-separated approved addresses |
-| `SES_MANAGED_IDENTITY_CLIENT_ID` | Optional user-assigned identity client ID; omit for system-assigned |
+| `SES_MANAGED_IDENTITY_CLIENT_ID` | Required for a user-assigned identity: its client ID (`$MI_CLIENT_ID` from section 1). Omit for a system-assigned identity. |
 
 Keep the Function App's normal host/storage settings; prefer identity-based host storage where supported and configured. Require HTTPS. The sample does not configure host storage, networking, rate limiting or authentication resources automatically.
 
@@ -214,6 +267,14 @@ Failed sends return 502 to the caller. The Function logs the exception type and,
 | STS exception, error code `AccessDenied` | Trust policy mismatch on `:aud`, `:oaud` or `:sub`, or the wrong `SES_ROLE_ARN` |
 | SES exception, error code `MessageRejected` | Sender not verified, or recipient not verified while in the sandbox |
 | SES exception, access denied | Role policy sender, recipient or `Resource` mismatch; in the sandbox, the recipient's identity is missing from `Resource` |
+
+Errors while running the section 1 setup commands:
+
+| Error | Likely cause |
+|---|---|
+| `parameter null or not set` | A variable from an earlier block is empty. The message names it. Run the section 1 blocks again from the top in the same shell. |
+| `Unsupported or invalid query filter clause specified for property 'servicePrincipalNames'` | An empty value reached `az ad sp show --id`, from a copy of the commands without the empty-value checks. Usually the Function App has no system-assigned identity (use the user-assigned block) or the shell lost its variables. |
+| `More than one application have the same display name` | Earlier attempts created several `ses-aws-federation` apps. Delete the unused ones or choose another display name. |
 
 To see which `sub` STS received, look for the `AssumeRoleWithWebIdentity` event in AWS CloudTrail. Where CloudTrail recorded the call, `userIdentity.userName` holds the token's subject. [CloudTrail logging for IAM and STS](https://docs.aws.amazon.com/IAM/latest/UserGuide/cloudtrail-integration.html)
 
