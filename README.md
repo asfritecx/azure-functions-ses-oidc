@@ -132,7 +132,7 @@ The first command should list one `ses-aws-federation` row and the second should
 
 1. The app role `AwsFederation.Access` allows only **Applications** as members and is assigned directly to the Function App's managed identity. [Microsoft's managed identity app role guide](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/assign-app-role-managed-identity-azure-cli)
 2. `appRoleAssignmentRequired=true` is the **Assignment required?** setting on the resource app's **Enterprise applications** entry. It blocks unassigned applications from getting new app-only tokens for the resource. [Microsoft's app-only token guidance](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow#controlling-tokens-without-the-roles-claim)
-3. The token the Function receives should have `ver` `2.0`, `iss` matching the provider URL below, `aud` equal to the resource app's bare client ID (`$APP_ID`), `azp` equal to the managed identity's client ID (`$MI_CLIENT_ID`), and `roles` containing `AwsFederation.Access`. For a managed identity's app-only token, `sub` is normally the managed identity's principal (object) ID (`$MI_PRINCIPAL_ID`). Where your plan gives you a console on the workload, inspect a fresh token there without logging or sharing it, and record the exact `sub`. Flex Consumption has no persistent Kudu console: use the principal ID and let the first test send confirm it (see [Troubleshooting](#troubleshooting)). Azure caches managed identity tokens, so changes to assignments can take time to appear. [Microsoft's managed identity token caching guidance](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/managed-identities-faq#are-managed-identities-tokens-cached)
+3. The token the Function receives should have `ver` `2.0`, `iss` matching the provider URL below, `aud` equal to the resource app's bare client ID (`$APP_ID`), `azp` equal to the managed identity's client ID (`$MI_CLIENT_ID`), and `roles` containing `AwsFederation.Access`. For a managed identity's app-only token, `sub` is the managed identity's principal (object) ID (`$MI_PRINCIPAL_ID`), so you don't need to decode a token. If STS rejects the token after deployment, [Troubleshooting](#troubleshooting) shows how to check the `sub` it received. Azure caches managed identity tokens, so changes to assignments can take time to appear. [Microsoft's managed identity token caching guidance](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/managed-identities-faq#are-managed-identities-tokens-cached)
 
 The Function requests `api://<application-id>/.default` using its managed identity. `/.default` targets the named resource and lets Entra resolve application permissions already granted for that resource. AWS STS independently checks the issuer, audience, client and subject in the trust policy. The AWS role's permissions policy controls what the resulting session can do in SES. [Microsoft's `/.default` guidance](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc#client-credentials-grant-flow-and-default)
 
@@ -142,38 +142,94 @@ For an existing v1 deployment, use a separate dedicated v2 resource app and test
 
 Configure SES first: verify your sending domain, enable DKIM and configure SPF/custom MAIL FROM and DMARC as appropriate. Use the same region in the policy and application.
 
-Create the OIDC provider for the tenant-specific v2.0 issuer. Set the provider audience to the managed identity's verified `azp`. The role's trust policy checks the following claims. [AWS claim mapping](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html)
+### Values from section 1
 
-| IAM trust condition suffix | Entra v2.0 token claim | Expected value |
-|---|---|---|
-| `:aud` | `azp` | Managed identity's client ID |
-| `:oaud` | `aud` | Resource app's bare application (client) ID |
-| `:sub` | `sub` | Exact subject from the token issued to the intended workload |
-
-Run this in a shell with the AWS CLI configured for the target account. Enter the values recorded in section 1.
+AWS needs four IDs from section 1. All four are GUIDs and easy to mix up. Print them in the section 1 shell:
 
 ```bash
-read -rp 'Entra tenant ID: ' TENANT_ID
-read -rp 'Managed identity client ID (verified azp): ' MI_CLIENT_ID
-aws iam create-open-id-connect-provider \
-  --url "https://login.microsoftonline.com/$TENANT_ID/v2.0" \
-  --client-id-list "$MI_CLIENT_ID"
+printf 'Entra tenant ID:               %s\nManaged identity client ID:    %s\nManaged identity principal ID: %s\nResource app ID:               %s\n' \
+  "${TENANT_ID:?}" "${MI_CLIENT_ID:?}" "${MI_PRINCIPAL_ID:?}" "${APP_ID:?}"
 ```
 
-If the issuer is already registered in the account, reuse it and add this audience with `aws iam add-client-id-to-open-id-connect-provider`. Use the provider ARN returned by AWS. Do not replace another application's provider or audience.
+Or copy them from the portal:
 
-Generate both IAM policies from the repository root (Python 3.8+ required).
+| Value | Variable | Where to find it in the portal |
+|---|---|---|
+| Entra tenant ID | `$TENANT_ID` | **Microsoft Entra ID** > Overview > **Tenant ID** |
+| Managed identity client ID | `$MI_CLIENT_ID` | User-assigned: **Managed Identities** > your identity > Overview > **Client ID**. System-assigned: **Enterprise applications**, set **Application type** to **Managed Identities**, open the Function App's entry > **Application ID**. |
+| Managed identity principal ID | `$MI_PRINCIPAL_ID` | User-assigned: **Managed Identities** > your identity > Overview > **Object (principal) ID**. System-assigned: Function App > **Identity** > **Object (principal) ID**. |
+| Resource app ID | `$APP_ID` | **App registrations** > `ses-aws-federation` > Overview > **Application (client) ID**. Not the Object ID. |
+
+AWS checks each value against a claim in the Entra token that the Function sends to STS. You don't need to decode a token to find them. [AWS claim mapping](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html)
+
+| Token claim | Contains | AWS check |
+|---|---|---|
+| `iss` | `https://login.microsoftonline.com/<tenant ID>/v2.0` | OIDC provider URL |
+| `azp` | Managed identity client ID | OIDC provider audience and trust policy `:aud`. When a token has `azp`, AWS uses it as the audience. |
+| `aud` | Resource app ID | Trust policy `:oaud` |
+| `sub` | Managed identity principal ID: in a managed identity's app-only token, the subject is the identity's own object ID | Trust policy `:sub` |
+
+So the OIDC provider audience is the managed identity's client ID, not the app registration's ID, and the trust policy's `sub` is the managed identity's principal ID. [AWS guide for Entra ID](https://aws.amazon.com/blogs/security/how-to-access-aws-resources-from-microsoft-entra-id-tenants-using-aws-security-token-service/)
+
+### Create the OIDC provider
+
+Run this in a shell with the AWS CLI signed in to the target account, such as AWS CloudShell. Paste the values printed above.
+
+```bash
+read -rp 'Entra tenant ID ($TENANT_ID): ' TENANT_ID
+read -rp 'Managed identity client ID ($MI_CLIENT_ID): ' MI_CLIENT_ID
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+PROVIDER_ARN="arn:aws:iam::${ACCOUNT_ID:?}:oidc-provider/login.microsoftonline.com/${TENANT_ID:?}/v2.0"
+aws iam create-open-id-connect-provider \
+  --url "https://login.microsoftonline.com/${TENANT_ID:?}/v2.0" \
+  --client-id-list "${MI_CLIENT_ID:?}"
+```
+
+If AWS reports `EntityAlreadyExists`, this tenant's issuer is already registered in the account, possibly for another application. Add this audience to the existing provider rather than replacing it:
+
+```bash
+aws iam add-client-id-to-open-id-connect-provider \
+  --open-id-connect-provider-arn "${PROVIDER_ARN:?}" --client-id "${MI_CLIENT_ID:?}"
+```
+
+Check the provider. `ClientIDList` must include the managed identity client ID:
+
+```bash
+aws iam get-open-id-connect-provider --open-id-connect-provider-arn "${PROVIDER_ARN:?}" \
+  --query "{Url:Url, ClientIDList:ClientIDList}"
+```
+
+### Generate the policies
+
+Run one of these from the repository root (Python 3.8+ required):
 
 | Shell | Command |
 |---|---|
 | Bash | `bash infra/scripts/update-policies.sh` |
 | Windows Command Prompt | `infra\scripts\update-policies.bat` |
 
-Both scripts prompt for the AWS account, Entra tenant and application IDs, verified managed identity `azp` and `sub`, SES region, identity, sender, comma-separated recipient allowlist and, for sandbox accounts, the recipients' verified identities. The generator stops if the sender is not covered by the SES identity. Each run regenerates `infra/trust-policy.json` and `infra/ses-policy.json` from the tracked examples, replacing any manual edits to the generated files. Review both outputs before running the AWS commands below. Keep the sender and recipients aligned with the Function App settings.
+Answer the prompts as follows:
+
+| Prompt | Enter |
+|---|---|
+| AWS account ID | `$ACCOUNT_ID` from the previous block, 12 digits |
+| Entra tenant ID | `$TENANT_ID` |
+| Resource app ID | `$APP_ID`, as a bare GUID without `api://` |
+| Managed identity client ID | `$MI_CLIENT_ID`, the same value as the OIDC provider audience |
+| Managed identity principal ID | `$MI_PRINCIPAL_ID`, the token's `sub` |
+| SES region | The region of your SES identity, such as `ap-southeast-1` |
+| SES verified domain or email identity | The identity as listed under SES > **Identities**, such as `example.com` |
+| Sender email | An address that identity covers. Use the same value for `SES_FROM_ADDRESS`. |
+| Allowed recipient emails | The same comma-separated list as `SES_ALLOWED_RECIPIENTS` |
+| SES sandbox recipient identities | In the sandbox, the verified identity of each test recipient (see below). Leave blank once you have production access. |
+
+The generator stops if a value has the wrong format, if two of the IDs are identical (usually one pasted twice), or if the sender is not covered by the SES identity. Each run regenerates `infra/trust-policy.json` and `infra/ses-policy.json` from the tracked examples, replacing any manual edits to the generated files. Review both outputs before running the AWS commands below.
 
 The sample SES policy permits `ses:SendEmail` for the configured sending identity and limits the sender and recipients. [SES permissions](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html)
 
 **SES sandbox:** choose a verified recipient or a mailbox simulator address and include it in both the Function and IAM allowlists. AWS warns that sandbox restrictions can prevent some IAM policies from working. In practice SES also authorizes `ses:SendEmail` against the identity that verified each recipient ([aws-sdk-js issue #3641](https://github.com/aws/aws-sdk-js/issues/3641)), so a policy scoped only to the sender's identity can return AccessDenied for a recipient verified separately, such as `you@gmail.com`. When the generator asks for sandbox recipient identities, enter each test recipient's verified email or domain identity; they are added to the policy's `Resource`. Once production access is granted, rerun the generator with that answer blank and update the role policy. [SES sandbox restrictions](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)
+
+### Create the role
 
 From the repository root:
 
@@ -184,6 +240,8 @@ aws iam put-role-policy --role-name azure-ses-sender \
   --policy-name ses-send-only --policy-document file://infra/ses-policy.json
 aws iam get-role --role-name azure-ses-sender --query Role.Arn --output text
 ```
+
+The last command prints the role ARN for the `SES_ROLE_ARN` setting. If the role already exists, `create-role` fails with `EntityAlreadyExists`: apply a regenerated trust policy with `aws iam update-assume-role-policy --role-name azure-ses-sender --policy-document file://infra/trust-policy.json` instead. `put-role-policy` replaces the inline policy on each run.
 
 ## 3. Configure and deploy
 
@@ -264,7 +322,7 @@ Failed sends return 502 to the caller. The Function logs the exception type and,
 |---|---|
 | `Managed identity token acquisition failed` | Managed identity not enabled, wrong `SES_MANAGED_IDENTITY_CLIENT_ID`, wrong `SES_AUDIENCE`, or **Assignment required** is on and the identity lacks the app role |
 | STS exception, error code `InvalidIdentityToken` | No IAM OIDC provider for the exact v2.0 issuer, or the provider's audience list lacks the managed identity's client ID (`azp`) |
-| STS exception, error code `AccessDenied` | Trust policy mismatch on `:aud`, `:oaud` or `:sub`, or the wrong `SES_ROLE_ARN` |
+| STS exception, error code `AccessDenied` | Trust policy mismatch on `:aud`, `:oaud` or `:sub` (often two IDs swapped: compare `infra/trust-policy.json` with [section 2](#values-from-section-1)), or the wrong `SES_ROLE_ARN` |
 | SES exception, error code `MessageRejected` | Sender not verified, or recipient not verified while in the sandbox |
 | SES exception, access denied | Role policy sender, recipient or `Resource` mismatch; in the sandbox, the recipient's identity is missing from `Resource` |
 
