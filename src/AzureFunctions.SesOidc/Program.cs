@@ -14,6 +14,6 @@ builder.Services.AddSingleton<TokenCredential>(_ =>
         settings.ManagedIdentityClientId is { } id
             ? ManagedIdentityId.FromUserAssignedClientId(id)
             : ManagedIdentityId.SystemAssigned));
-builder.Services.AddSingleton<SesEmailSender>();
+builder.Services.AddSingleton<IEmailSender, SesEmailSender>();
 
 builder.Build().Run();

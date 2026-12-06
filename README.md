@@ -2,7 +2,7 @@
 
 A small .NET 10 isolated-worker Azure Functions example that sends a plain-text email using Amazon SES API v2. The function uses a managed identity to get a Microsoft Entra access token, exchanges it for short-lived AWS STS credentials and calls SES. No permanent AWS access keys or Entra client secrets are used for the outbound AWS flow.
 
-**Status:** Low-volume reference implementation. [GitHub Actions builds the sample and reports dependency advisories](https://github.com/asfritecx/azure-functions-ses-oidc/actions/workflows/build.yml). End-to-end verification from the deployed Azure Function through AWS STS and SES is pending.
+**Status:** Low-volume reference implementation. [GitHub Actions builds the sample, runs the unit tests and reports dependency advisories](https://github.com/asfritecx/azure-functions-ses-oidc/actions/workflows/build.yml). End-to-end verification from the deployed Azure Function through AWS STS and SES is pending.
 
 ## Architecture
 
@@ -27,19 +27,32 @@ AWS IAM trusts the tenant-specific Entra v2.0 issuer, managed identity client ID
 
 ## Prerequisites
 
-- .NET 10 SDK, Azure Functions Core Tools v4, Azure CLI, and AWS CLI. The policy generators also require Python 3.8 or later.
+- .NET 10 SDK, Azure Functions Core Tools v4, Azure CLI, and AWS CLI. The policy generators also require Python 3.8 or later. A local run also needs the Azurite storage emulator.
 - Azure Functions v4 on a hosting plan that supports .NET 10 isolated. For a new Linux consumption-based app, choose Flex Consumption. [Azure Functions runtime support](https://learn.microsoft.com/en-us/azure/azure-functions/supported-languages)
 - Permissions to create Entra application registrations/service principals and configure IAM/SES. Use an administrative setup identity, not the runtime role.
 - Amazon SES verified sender/domain in the selected region. In the sandbox, verify test recipients as well, or use the mailbox simulator if included in the allowlists. Request production access before real unverified-recipient traffic.
 
 ## 1. Azure identity and token audience
 
-Create a new Function App and enable its system-assigned managed identity under Identity. Record the tenant ID and its principal (object) ID. Alternatively attach a user-assigned identity and record both its principal ID and client ID.
+Create a new Function App and enable its system-assigned managed identity under Identity. Alternatively attach a user-assigned identity. You need the identity's principal (object) ID and its client ID. The portal's Identity page shows only the object ID for a system-assigned identity, so read both with the Azure CLI.
 
-In the Function App tenant, create a dedicated, single-tenant resource app registration. Run the following with Bash after `az login` and selecting the correct tenant/subscription:
+Run the following with Bash after `az login` and selecting the correct tenant/subscription. Keep the same shell open for the rest of this section.
 
 ```bash
+read -rp 'Resource group: ' RESOURCE_GROUP
+read -rp 'Function App name: ' FUNCTION_APP
 TENANT_ID=$(az account show --query tenantId -o tsv)
+MI_PRINCIPAL_ID=$(az functionapp identity show --resource-group "$RESOURCE_GROUP" \
+  --name "$FUNCTION_APP" --query principalId -o tsv)
+MI_CLIENT_ID=$(az ad sp show --id "$MI_PRINCIPAL_ID" --query appId -o tsv)
+echo "Tenant: $TENANT_ID  Principal: $MI_PRINCIPAL_ID  Client: $MI_CLIENT_ID"
+```
+
+For a user-assigned identity, set both values from `az identity show --resource-group <group> --name <identity> --query "{principalId:principalId, clientId:clientId}"` instead.
+
+In the Function App tenant, create a dedicated, single-tenant resource app registration:
+
+```bash
 APP_ID=$(az ad app create --display-name ses-aws-federation \
   --sign-in-audience AzureADMyOrg --query appId -o tsv)
 az ad app update --id "$APP_ID" --identifier-uris "api://$APP_ID"
@@ -52,9 +65,21 @@ az ad app show --id "$APP_ID" --query api.requestedAccessTokenVersion -o json
 
 The last command should return `2`. Keep this resource app dedicated to AWS federation and separate from the Function's inbound HTTP authentication.
 
-1. In the resource app registration, create an app role with the value `AwsFederation.Access` and **Applications** as the allowed member type. Assign it directly to the Function App's managed identity. [Microsoft's managed identity app role guide](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/assign-app-role-managed-identity-azure-cli)
-2. In the resource app's **Enterprise applications** entry, open **Properties** and set **Assignment required?** to **Yes**. This blocks unassigned applications from getting new app-only tokens for the resource. [Microsoft's app-only token guidance](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow#controlling-tokens-without-the-roles-claim)
-3. On the intended workload, inspect a fresh token locally without logging or sharing it. Confirm `ver` is `2.0`, `iss` matches the provider URL below, `aud` is the resource app's bare client ID, `azp` is the managed identity's client ID, and `roles` contains `AwsFederation.Access`. Record the exact `sub` for the trust policy. Azure caches managed identity tokens, so changes to assignments can take time to appear. [Microsoft's managed identity token caching guidance](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/managed-identities-faq#are-managed-identities-tokens-cached)
+Next, add the app role, assign it to the managed identity and require assignment. Run this once, on the new resource app: `--app-roles` replaces the app's existing roles.
+
+```bash
+ROLE_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+az ad app update --id "$APP_ID" --app-roles "$(printf '[{"allowedMemberTypes":["Application"],"description":"Request tokens for AWS SES federation.","displayName":"AwsFederation.Access","id":"%s","isEnabled":true,"value":"AwsFederation.Access"}]' "$ROLE_ID")"
+RESOURCE_SP_ID=$(az ad sp show --id "$APP_ID" --query id -o tsv)
+az rest --method POST \
+  --url "https://graph.microsoft.com/v1.0/servicePrincipals/$MI_PRINCIPAL_ID/appRoleAssignments" \
+  --body "$(printf '{"principalId":"%s","resourceId":"%s","appRoleId":"%s"}' "$MI_PRINCIPAL_ID" "$RESOURCE_SP_ID" "$ROLE_ID")"
+az ad sp update --id "$APP_ID" --set appRoleAssignmentRequired=true
+```
+
+1. The app role `AwsFederation.Access` allows only **Applications** as members and is assigned directly to the Function App's managed identity. [Microsoft's managed identity app role guide](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/assign-app-role-managed-identity-azure-cli)
+2. `appRoleAssignmentRequired=true` is the **Assignment required?** setting on the resource app's **Enterprise applications** entry. It blocks unassigned applications from getting new app-only tokens for the resource. [Microsoft's app-only token guidance](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow#controlling-tokens-without-the-roles-claim)
+3. The token the Function receives should have `ver` `2.0`, `iss` matching the provider URL below, `aud` equal to the resource app's bare client ID (`$APP_ID`), `azp` equal to the managed identity's client ID (`$MI_CLIENT_ID`), and `roles` containing `AwsFederation.Access`. For a managed identity's app-only token, `sub` is normally the managed identity's principal (object) ID (`$MI_PRINCIPAL_ID`). Where your plan gives you a console on the workload, inspect a fresh token there without logging or sharing it, and record the exact `sub`. Flex Consumption has no persistent Kudu console: use the principal ID and let the first test send confirm it (see [Troubleshooting](#troubleshooting)). Azure caches managed identity tokens, so changes to assignments can take time to appear. [Microsoft's managed identity token caching guidance](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/managed-identities-faq#are-managed-identities-tokens-cached)
 
 The Function requests `api://<application-id>/.default` using its managed identity. `/.default` targets the named resource and lets Entra resolve application permissions already granted for that resource. AWS STS independently checks the issuer, audience, client and subject in the trust policy. The AWS role's permissions policy controls what the resulting session can do in SES. [Microsoft's `/.default` guidance](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc#client-credentials-grant-flow-and-default)
 
@@ -72,7 +97,10 @@ Create the OIDC provider for the tenant-specific v2.0 issuer. Set the provider a
 | `:oaud` | `aud` | Resource app's bare application (client) ID |
 | `:sub` | `sub` | Exact subject from the token issued to the intended workload |
 
+Run this in a shell with the AWS CLI configured for the target account. Enter the values recorded in section 1.
+
 ```bash
+read -rp 'Entra tenant ID: ' TENANT_ID
 read -rp 'Managed identity client ID (verified azp): ' MI_CLIENT_ID
 aws iam create-open-id-connect-provider \
   --url "https://login.microsoftonline.com/$TENANT_ID/v2.0" \
@@ -88,9 +116,11 @@ Generate both IAM policies from the repository root (Python 3.8+ required).
 | Bash | `bash infra/scripts/update-policies.sh` |
 | Windows Command Prompt | `infra\scripts\update-policies.bat` |
 
-Both scripts prompt for the AWS account, Entra tenant and application IDs, verified managed identity `azp` and `sub`, SES region, identity, sender and comma-separated recipient allowlist. Each run regenerates `infra/trust-policy.json` and `infra/ses-policy.json` from the tracked examples, replacing any manual edits to the generated files. Review both outputs before running the AWS commands below. Keep the sender and recipients aligned with the Function App settings.
+Both scripts prompt for the AWS account, Entra tenant and application IDs, verified managed identity `azp` and `sub`, SES region, identity, sender, comma-separated recipient allowlist and, for sandbox accounts, the recipients' verified identities. The generator stops if the sender is not covered by the SES identity. Each run regenerates `infra/trust-policy.json` and `infra/ses-policy.json` from the tracked examples, replacing any manual edits to the generated files. Review both outputs before running the AWS commands below. Keep the sender and recipients aligned with the Function App settings.
 
-The sample SES policy permits `ses:SendEmail` for the configured sending identity and limits the sender and recipients. In the SES sandbox, choose a verified recipient or a mailbox simulator address and include it in both the Function and IAM allowlists. [SES permissions](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html) · [SES sandbox restrictions](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)
+The sample SES policy permits `ses:SendEmail` for the configured sending identity and limits the sender and recipients. [SES permissions](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html)
+
+**SES sandbox:** choose a verified recipient or a mailbox simulator address and include it in both the Function and IAM allowlists. AWS warns that sandbox restrictions can prevent some IAM policies from working. In practice SES also authorizes `ses:SendEmail` against the identity that verified each recipient ([aws-sdk-js issue #3641](https://github.com/aws/aws-sdk-js/issues/3641)), so a policy scoped only to the sender's identity can return AccessDenied for a recipient verified separately, such as `you@gmail.com`. When the generator asks for sandbox recipient identities, enter each test recipient's verified email or domain identity; they are added to the policy's `Resource`. Once production access is granted, rerun the generator with that answer blank and update the role policy. [SES sandbox restrictions](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)
 
 From the repository root:
 
@@ -99,7 +129,7 @@ aws iam create-role --role-name azure-ses-sender \
   --assume-role-policy-document file://infra/trust-policy.json
 aws iam put-role-policy --role-name azure-ses-sender \
   --policy-name ses-send-only --policy-document file://infra/ses-policy.json
-aws iam get-role --role-name azure-ses-sender --query Role.Arn -o text
+aws iam get-role --role-name azure-ses-sender --query Role.Arn --output text
 ```
 
 ## 3. Configure and deploy
@@ -110,14 +140,17 @@ Add these application settings to the Function App (do not use an AWS access key
 |---|---|
 | `SES_ROLE_ARN` | IAM role ARN |
 | `SES_AUDIENCE` | Resource app's Application ID URI, `api://<application-id>`. The Function appends `/.default` when requesting a token. |
-| `SES_REGION` | Region with the SES identity, e.g. `ap-southeast-1` |
+| `SES_REGION` | Region code with the SES identity, e.g. `ap-southeast-1`. The Function refuses to start with a malformed code. |
 | `SES_FROM_ADDRESS` | Fixed verified sender |
 | `SES_ALLOWED_RECIPIENTS` | Comma-separated approved addresses |
 | `SES_MANAGED_IDENTITY_CLIENT_ID` | Optional user-assigned identity client ID; omit for system-assigned |
 
 Keep the Function App's normal host/storage settings; prefer identity-based host storage where supported and configured. Require HTTPS. The sample does not configure host storage, networking, rate limiting or authentication resources automatically.
 
+From the repository root:
+
 ```bash
+dotnet test tests/AzureFunctions.SesOidc.Tests/AzureFunctions.SesOidc.Tests.csproj -c Release
 cd src/AzureFunctions.SesOidc
 dotnet restore
 dotnet build -c Release
@@ -126,6 +159,8 @@ func azure functionapp publish <your-function-app-name>
 ```
 
 Package versions are pinned example baselines, not asserted latest. Review and update them after dependency audit and a successful build. Managed identity acquisition is intended to run on the deployed Azure workload, not a developer workstation. `local.settings.example.json` is illustrative only; local Functions Core Tools can bypass HTTP key enforcement and the local host cannot normally acquire this managed identity. Never point unauthenticated local testing at a production mail sender.
+
+To check request validation locally, copy `local.settings.example.json` to `local.settings.json` in `src/AzureFunctions.SesOidc`, start Azurite, then run `func start`. The endpoint is `http://localhost:7071/api/email`. The 415, 400, 413 and 403 rows of the [verification checklist](#verification-checklist) behave as listed. An allowlisted recipient returns 502 `Email service unavailable.` because no managed identity is available.
 
 ## 4. Secure the HTTP endpoint
 
@@ -166,7 +201,21 @@ Expected response (illustrative): HTTP 202 and `{"status":"accepted","messageId"
 | Correct identity, sender and recipient | 202 with MessageId; verify delivery |
 | Easy Auth enabled, missing or unauthorized caller token | Rejected at authentication/authorization boundary |
 
-No live cloud tests are automated by this repository. The GitHub workflow builds on push/PR and prints vulnerability scan results; it does not deploy, send emails or enforce a vulnerability gate. Review output and pin actions by full commit SHA before a production CI workflow.
+The unit tests in `tests/` cover settings validation, the 415, 400, 413, 403 and 502 responses, the token scope and log redaction, using test doubles. No live cloud tests are automated by this repository. The GitHub workflow builds, runs the unit tests on push/PR and prints vulnerability scan results; it does not deploy, send emails or enforce a vulnerability gate. Review output and pin actions by full commit SHA before a production CI workflow.
+
+## Troubleshooting
+
+Failed sends return 502 to the caller. The Function logs the exception type and, for AWS failures, the AWS error code and request ID. It never logs the token, recipient or exception message.
+
+| Logged | Likely cause |
+|---|---|
+| `Managed identity token acquisition failed` | Managed identity not enabled, wrong `SES_MANAGED_IDENTITY_CLIENT_ID`, wrong `SES_AUDIENCE`, or **Assignment required** is on and the identity lacks the app role |
+| STS exception, error code `InvalidIdentityToken` | No IAM OIDC provider for the exact v2.0 issuer, or the provider's audience list lacks the managed identity's client ID (`azp`) |
+| STS exception, error code `AccessDenied` | Trust policy mismatch on `:aud`, `:oaud` or `:sub`, or the wrong `SES_ROLE_ARN` |
+| SES exception, error code `MessageRejected` | Sender not verified, or recipient not verified while in the sandbox |
+| SES exception, access denied | Role policy sender, recipient or `Resource` mismatch; in the sandbox, the recipient's identity is missing from `Resource` |
+
+To see which `sub` STS received, look for the `AssumeRoleWithWebIdentity` event in AWS CloudTrail. Where CloudTrail recorded the call, `userIdentity.userName` holds the token's subject. [CloudTrail logging for IAM and STS](https://docs.aws.amazon.com/IAM/latest/UserGuide/cloudtrail-integration.html)
 
 ## Scope and limitations
 
@@ -174,9 +223,8 @@ No live cloud tests are automated by this repository. The GitHub workflow builds
 - Application and IAM allowlists limit relay abuse, but are not rate limiting. An authorized caller can still send repeated messages. Use quotas, APIM throttling and monitoring for production.
 - One STS session per send; managed identity credential is reused. For higher volume cache short-lived AWS sessions in memory with synchronized refresh and client reuse.
 - SES SDK retries disabled to reduce duplicates on uncertain outcomes. Caller retries can still create duplicates. Add an idempotency store/queue and a documented retry policy for production.
-- No access token, AWS credential, body, recipient or raw exception is logged by the application. Review host, SDK, platform and proxy telemetry settings separately.
+- No access token, AWS credential, body, recipient or raw exception is logged by the application. AWS failures log only the exception type, error code, status and request ID. Review host, SDK, platform and proxy telemetry settings separately.
 - Never grant the runtime identity broad Azure administration or AWS permissions. Keep outbound token audience dedicated and pin trust to the specific workload.
-- The repository currently has no license file.
 
 ## References
 
@@ -190,3 +238,7 @@ No live cloud tests are automated by this repository. The GitHub workflow builds
 - [Entra token claims](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference)
 - [SES IAM permissions](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html)
 - [SES API v2 SendEmail](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html)
+
+## License
+
+[MIT](LICENSE)

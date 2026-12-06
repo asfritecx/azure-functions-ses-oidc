@@ -10,6 +10,8 @@ GUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 DOMAIN = LABEL + r"(?:\." + LABEL + ")+"
 EMAIL = r"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@" + DOMAIN
+IDENTITY = DOMAIN + "|" + EMAIL
+SIMULATOR = "@simulator.amazonses.com"
 
 
 def ask(label, pattern):
@@ -19,6 +21,30 @@ def ask(label, pattern):
     return value
 
 
+def ask_list(label, pattern, required=True):
+    values = [s.strip() for s in input(label + ": ").split(",") if s.strip()]
+    if required and not values:
+        raise ValueError("Enter at least one value for " + label.lower())
+    invalid = [value for value in values if not re.fullmatch(pattern, value)]
+    if invalid:
+        raise ValueError("Invalid entry: " + ", ".join(invalid))
+    # Keep the first spelling of each value, ignoring case.
+    unique = {}
+    for value in values:
+        unique.setdefault(value.lower(), value)
+    return list(unique.values())
+
+
+def covers(identity, address):
+    """Return True when a verified SES identity covers the email address."""
+    identity = identity.lower()
+    address = address.lower()
+    if "@" in identity:
+        return address == identity
+    domain = address.rsplit("@", 1)[1]
+    return domain == identity or domain.endswith("." + identity)
+
+
 def main():
     account = ask("AWS account ID (12 digits)", r"[0-9]{12}")
     tenant = ask("Entra tenant ID", GUID)
@@ -26,11 +52,23 @@ def main():
     client = ask("Managed identity client ID (verified azp)", GUID)
     subject = ask("Verified managed identity sub claim", r"[A-Za-z0-9_+=./-]+")
     region = ask("SES region", r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+")
-    identity = ask("SES verified domain or email identity", DOMAIN + "|" + EMAIL)
+    identity = ask("SES verified domain or email identity", IDENTITY)
     sender = ask("Sender email", EMAIL)
-    recipients = [s.strip() for s in input("Allowed recipient emails (comma-separated): ").split(",")]
-    if not all(re.fullmatch(EMAIL, address) for address in recipients):
-        raise ValueError("Enter a comma-separated list of individual recipient addresses")
+    if not covers(identity, sender):
+        raise ValueError(f"Sender {sender} is not covered by the SES identity {identity}")
+    recipients = ask_list("Allowed recipient emails (comma-separated)", EMAIL)
+    # In the SES sandbox, SES also authorizes ses:SendEmail against the identity
+    # that verified each recipient, so those identities must be policy resources.
+    sandbox = ask_list(
+        "SES sandbox recipient identities (comma-separated verified domains or emails; "
+        "leave blank with production access)", IDENTITY, required=False)
+
+    identities = [identity] + [i for i in sandbox if i.lower() != identity.lower()]
+    for address in recipients:
+        if sandbox and not address.lower().endswith(SIMULATOR) and \
+                not any(covers(i, address) for i in identities):
+            print(f"Warning: no listed identity covers {address}. "
+                  "The SES sandbox rejects unverified recipients.", file=sys.stderr)
 
     trust_text = (INFRA / "trust-policy.example.json").read_text(encoding="utf-8")
     for token, value in (("<account-id>", account), ("<tenant-id>", tenant),
@@ -39,7 +77,8 @@ def main():
     trust = json.loads(trust_text)
     ses = json.loads((INFRA / "ses-policy.example.json").read_text(encoding="utf-8"))
     statement = ses["Statement"][0]
-    statement["Resource"] = f"arn:aws:ses:{region}:{account}:identity/{identity}"
+    arns = [f"arn:aws:ses:{region}:{account}:identity/{i}" for i in identities]
+    statement["Resource"] = arns[0] if len(arns) == 1 else arns
     statement["Condition"]["StringEqualsIgnoreCase"]["ses:FromAddress"] = sender
     statement["Condition"]["ForAllValues:StringEqualsIgnoreCase"]["ses:Recipients"] = recipients
 

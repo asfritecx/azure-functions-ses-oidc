@@ -1,9 +1,10 @@
 using System.Net.Mail;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
 
 namespace AzureFunctions.SesOidc;
 
-public sealed record SesSettings(
+public sealed partial record SesSettings(
     string RoleArn,
     string Audience,
     string Region,
@@ -30,6 +31,8 @@ public sealed record SesSettings(
         if (!roleArn.StartsWith("arn:aws:iam::", StringComparison.Ordinal) ||
             !roleArn.Contains(":role/", StringComparison.Ordinal))
             throw new InvalidOperationException("SES_ROLE_ARN must identify an AWS IAM role.");
+        if (!RegionPattern().IsMatch(region))
+            throw new InvalidOperationException("SES_REGION must be an AWS Region code such as ap-southeast-1.");
         if (!audience.StartsWith("api://", StringComparison.Ordinal) ||
             !Guid.TryParse(audience[6..], out _))
             throw new InvalidOperationException("SES_AUDIENCE must be api://<application-id>.");
@@ -41,6 +44,10 @@ public sealed record SesSettings(
         return new(roleArn, audience, region, from, recipients,
             string.IsNullOrEmpty(clientId) ? null : clientId);
     }
+
+    // An unknown Region code would otherwise fail later as a DNS error on every send.
+    [GeneratedRegex(@"\A[a-z]{2}(-[a-z0-9]+)+-[0-9]+\z", RegexOptions.CultureInvariant)]
+    private static partial Regex RegionPattern();
 
     public static bool IsSimpleAddress(string? value) =>
         value is { Length: > 0 and <= 254 } &&

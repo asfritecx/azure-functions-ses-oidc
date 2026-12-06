@@ -13,3 +13,4 @@
 *.key
 infra/trust-policy.json
 infra/ses-policy.json
+__pycache__/

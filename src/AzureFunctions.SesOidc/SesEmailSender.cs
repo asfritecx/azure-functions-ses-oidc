@@ -8,7 +8,7 @@ using Azure.Core;
 
 namespace AzureFunctions.SesOidc;
 
-public sealed class SesEmailSender(TokenCredential credential, SesSettings settings)
+public sealed class SesEmailSender(TokenCredential credential, SesSettings settings) : IEmailSender
 {
     public async Task<string> SendAsync(
         string to, string subject, string text, CancellationToken ct)
