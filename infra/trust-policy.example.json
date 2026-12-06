@@ -1,0 +1,19 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::<account-id>:oidc-provider/login.microsoftonline.com/<tenant-id>/v2.0"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "login.microsoftonline.com/<tenant-id>/v2.0:aud": "<managed-identity-client-id>",
+          "login.microsoftonline.com/<tenant-id>/v2.0:oaud": "<application-id>",
+          "login.microsoftonline.com/<tenant-id>/v2.0:sub": "<managed-identity-principal-id>"
+        }
+      }
+    }
+  ]
+}
