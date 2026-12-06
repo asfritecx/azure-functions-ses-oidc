@@ -11,6 +11,7 @@ LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 DOMAIN = LABEL + r"(?:\." + LABEL + ")+"
 EMAIL = r"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@" + DOMAIN
 IDENTITY = DOMAIN + "|" + EMAIL
+CONFIGURATION_SET = r"[A-Za-z0-9_-]{1,64}"
 SIMULATOR = "@simulator.amazonses.com"
 
 
@@ -18,8 +19,10 @@ def prompt(label, hint):
     return input(f"{label} ({hint}): " if hint else f"{label}: ")
 
 
-def ask(label, pattern, hint=""):
+def ask(label, pattern, hint="", required=True):
     value = prompt(label, hint).strip()
+    if not value and not required:
+        return ""
     if not re.fullmatch(pattern, value):
         raise ValueError(f"Invalid value for {label}")
     return value
@@ -70,6 +73,11 @@ def main():
                     "Managed identity client ID": client, "Managed identity principal ID": principal})
     region = ask("SES region", r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+", "for example ap-southeast-1")
     identity = ask("SES verified domain or email identity", IDENTITY)
+    # SES also authorizes ses:SendEmail against the configuration set it applies to
+    # the send. The Function names none, so only the identity's default one can apply.
+    configuration_set = ask(
+        "Default configuration set of that identity", CONFIGURATION_SET,
+        "name; leave blank if it has none", required=False)
     sender = ask("Sender email", EMAIL)
     if not covers(identity, sender):
         raise ValueError(f"Sender {sender} is not covered by the SES identity {identity}")
@@ -96,6 +104,8 @@ def main():
     ses = json.loads((INFRA / "ses-policy.example.json").read_text(encoding="utf-8"))
     statement = ses["Statement"][0]
     arns = [f"arn:aws:ses:{region}:{account}:identity/{i}" for i in identities]
+    if configuration_set:
+        arns.append(f"arn:aws:ses:{region}:{account}:configuration-set/{configuration_set}")
     statement["Resource"] = arns[0] if len(arns) == 1 else arns
     statement["Condition"]["StringEqualsIgnoreCase"]["ses:FromAddress"] = sender
     statement["Condition"]["ForAllValues:StringEqualsIgnoreCase"]["ses:Recipients"] = recipients

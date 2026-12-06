@@ -219,6 +219,7 @@ Answer the prompts as follows:
 | Managed identity principal ID | `$MI_PRINCIPAL_ID`, the token's `sub` |
 | SES region | The region of your SES identity, such as `ap-southeast-1` |
 | SES verified domain or email identity | The identity as listed under SES > **Identities**, such as `example.com` |
+| Default configuration set of that identity | The name of the identity's default configuration set (see below). Leave blank if it has none. |
 | Sender email | An address that identity covers. Use the same value for `SES_FROM_ADDRESS`. |
 | Allowed recipient emails | The same comma-separated list as `SES_ALLOWED_RECIPIENTS` |
 | SES sandbox recipient identities | In the sandbox, the verified identity of each test recipient (see below). Leave blank once you have production access. |
@@ -226,6 +227,17 @@ Answer the prompts as follows:
 The generator stops if a value has the wrong format, if two of the IDs are identical (usually one pasted twice), or if the sender is not covered by the SES identity. Each run regenerates `infra/trust-policy.json` and `infra/ses-policy.json` from the tracked examples, replacing any manual edits to the generated files. Review both outputs before running the AWS commands below.
 
 The sample SES policy permits `ses:SendEmail` for the configured sending identity and limits the sender and recipients. [SES permissions](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html)
+
+**Default configuration set:** SES can authorize `ses:SendEmail` against the configuration set a send uses as well as the sending identity. [SES API v2 actions and resources](https://docs.aws.amazon.com/service-authorization/latest/reference/list_sesv2.html) The Function names no configuration set, but SES applies an identity's default configuration set to every send from it. In practice SES then authorizes the send against that configuration set too ([aws-sdk-net issue #3550](https://github.com/aws/aws-sdk-net/issues/3550)), so a policy scoped only to the identity returns AccessDenied. Check for one before running the generator:
+
+```bash
+read -rp 'SES region: ' SES_REGION
+read -rp 'SES verified domain or email identity: ' SES_IDENTITY
+aws sesv2 get-email-identity --region "${SES_REGION:?}" --email-identity "${SES_IDENTITY:?}" \
+  --query ConfigurationSetName --output text
+```
+
+`None` means the identity has no default configuration set: leave the generator's prompt blank. Otherwise enter the printed name, and the generator adds the configuration set's ARN to the policy's `Resource`. The console shows the same value under SES > **Identities** > the identity > **Configuration set**. If you assign, change or remove the default configuration set later, rerun the generator and update the role policy. [Default configuration sets](https://docs.aws.amazon.com/ses/latest/dg/managing-configuration-sets.html#default-config-sets)
 
 **SES sandbox:** choose a verified recipient or a mailbox simulator address and include it in both the Function and IAM allowlists. AWS warns that sandbox restrictions can prevent some IAM policies from working. In practice SES also authorizes `ses:SendEmail` against the identity that verified each recipient ([aws-sdk-js issue #3641](https://github.com/aws/aws-sdk-js/issues/3641)), so a policy scoped only to the sender's identity can return AccessDenied for a recipient verified separately, such as `you@gmail.com`. When the generator asks for sandbox recipient identities, enter each test recipient's verified email or domain identity; they are added to the policy's `Resource`. Once production access is granted, rerun the generator with that answer blank and update the role policy. [SES sandbox restrictions](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)
 
@@ -357,7 +369,7 @@ Failed sends return 502 to the caller. The Function logs the exception type and,
 | STS exception, error code `InvalidIdentityToken` | No IAM OIDC provider for the exact v2.0 issuer, or the provider's audience list lacks the managed identity's client ID (`azp`) |
 | STS exception, error code `AccessDenied` | Trust policy mismatch on `:aud`, `:oaud` or `:sub` (often two IDs swapped: compare `infra/trust-policy.json` with [section 2](#values-from-section-1)), or the wrong `SES_ROLE_ARN` |
 | SES exception, error code `MessageRejected` | Sender not verified, or recipient not verified while in the sandbox |
-| SES exception, access denied | Role policy sender, recipient or `Resource` mismatch; in the sandbox, the recipient's identity is missing from `Resource` |
+| SES exception, error code `AccessDeniedException` | Role policy sender, recipient or `Resource` mismatch. `Resource` must also list the sending identity's [default configuration set](#generate-the-policies), if it has one, and in the sandbox each recipient's identity. |
 
 Errors while running the section 1 setup commands:
 
