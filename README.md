@@ -256,6 +256,39 @@ Add these application settings to the Function App (do not use an AWS access key
 | `SES_ALLOWED_RECIPIENTS` | Comma-separated approved addresses |
 | `SES_MANAGED_IDENTITY_CLIENT_ID` | Required for a user-assigned identity: its client ID (`$MI_CLIENT_ID` from section 1). Omit for a system-assigned identity. |
 
+Set them with the Azure CLI, in the section 1 shell. If that session has ended, run the first block of section 1 again, then set `APP_ID` with `APP_ID=$(az ad app list --display-name ses-aws-federation --query "[0].appId" -o tsv)`. Paste the role ARN printed at the end of section 2 when prompted.
+
+```bash
+read -rp 'IAM role ARN (SES_ROLE_ARN): ' SES_ROLE_ARN
+read -rp 'SES region, such as ap-southeast-1 (SES_REGION): ' SES_REGION
+read -rp 'Sender email (SES_FROM_ADDRESS): ' SES_FROM_ADDRESS
+read -rp 'Allowed recipients, comma-separated (SES_ALLOWED_RECIPIENTS): ' SES_ALLOWED_RECIPIENTS
+az functionapp config appsettings set --resource-group "${RESOURCE_GROUP:?}" \
+  --name "${FUNCTION_APP:?}" --output none --settings \
+  "SES_ROLE_ARN=${SES_ROLE_ARN:?}" \
+  "SES_AUDIENCE=api://${APP_ID:?}" \
+  "SES_REGION=${SES_REGION:?}" \
+  "SES_FROM_ADDRESS=${SES_FROM_ADDRESS:?}" \
+  "SES_ALLOWED_RECIPIENTS=${SES_ALLOWED_RECIPIENTS:?}"
+```
+
+For a user-assigned identity, also set its client ID. Skip this for a system-assigned identity.
+
+```bash
+az functionapp config appsettings set --resource-group "${RESOURCE_GROUP:?}" \
+  --name "${FUNCTION_APP:?}" --output none \
+  --settings "SES_MANAGED_IDENTITY_CLIENT_ID=${MI_CLIENT_ID:?}"
+```
+
+Check the result. The query lists only the `SES_` settings, which hold no secrets:
+
+```bash
+az functionapp config appsettings list --resource-group "${RESOURCE_GROUP:?}" \
+  --name "${FUNCTION_APP:?}" --query "[?starts_with(name, 'SES_')]" -o table
+```
+
+`--output none` keeps `set` from printing every app setting; older Azure CLI versions include values such as storage connection strings in that output. Changing app settings restarts the Function App. The Function checks these values at startup and does not start if one is malformed, so if sends fail after this step, check the log stream for `Missing setting` or a format error.
+
 Keep the Function App's normal host/storage settings; prefer identity-based host storage where supported and configured. Require HTTPS. The sample does not configure host storage, networking, rate limiting or authentication resources automatically.
 
 From the repository root:
