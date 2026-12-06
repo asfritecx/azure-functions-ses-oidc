@@ -14,17 +14,21 @@ IDENTITY = DOMAIN + "|" + EMAIL
 SIMULATOR = "@simulator.amazonses.com"
 
 
-def ask(label, pattern):
-    value = input(label + ": ").strip()
+def prompt(label, hint):
+    return input(f"{label} ({hint}): " if hint else f"{label}: ")
+
+
+def ask(label, pattern, hint=""):
+    value = prompt(label, hint).strip()
     if not re.fullmatch(pattern, value):
-        raise ValueError("Invalid " + label.lower())
+        raise ValueError(f"Invalid value for {label}")
     return value
 
 
-def ask_list(label, pattern, required=True):
-    values = [s.strip() for s in input(label + ": ").split(",") if s.strip()]
+def ask_list(label, pattern, hint="", required=True):
+    values = [s.strip() for s in prompt(label, hint).split(",") if s.strip()]
     if required and not values:
-        raise ValueError("Enter at least one value for " + label.lower())
+        raise ValueError(f"Enter at least one value for {label}")
     invalid = [value for value in values if not re.fullmatch(pattern, value)]
     if invalid:
         raise ValueError("Invalid entry: " + ", ".join(invalid))
@@ -45,23 +49,36 @@ def covers(identity, address):
     return domain == identity or domain.endswith("." + identity)
 
 
+def check_distinct(ids):
+    """Each Entra ID is a different GUID; a repeat usually means one was pasted twice."""
+    seen = {}
+    for name, value in ids.items():
+        first = seen.setdefault(value.lower(), name)
+        if first != name:
+            raise ValueError(f"{first} and {name} have the same value. They are different IDs: "
+                             "see README section 2, Values from section 1.")
+
+
 def main():
-    account = ask("AWS account ID (12 digits)", r"[0-9]{12}")
-    tenant = ask("Entra tenant ID", GUID)
-    app = ask("Audience application ID (GUID)", GUID)
-    client = ask("Managed identity client ID (verified azp)", GUID)
-    subject = ask("Verified managed identity sub claim", r"[A-Za-z0-9_+=./-]+")
-    region = ask("SES region", r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+")
+    # README section 2 lists where to find each value.
+    account = ask("AWS account ID", r"[0-9]{12}", "12 digits")
+    tenant = ask("Entra tenant ID", GUID, "$TENANT_ID")
+    app = ask("Resource app ID", GUID, "$APP_ID: ses-aws-federation Application (client) ID, without api://")
+    client = ask("Managed identity client ID", GUID, "$MI_CLIENT_ID: the token's azp claim")
+    principal = ask("Managed identity principal ID", GUID, "$MI_PRINCIPAL_ID: Object (principal) ID, the token's sub claim")
+    check_distinct({"Entra tenant ID": tenant, "Resource app ID": app,
+                    "Managed identity client ID": client, "Managed identity principal ID": principal})
+    region = ask("SES region", r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+", "for example ap-southeast-1")
     identity = ask("SES verified domain or email identity", IDENTITY)
     sender = ask("Sender email", EMAIL)
     if not covers(identity, sender):
         raise ValueError(f"Sender {sender} is not covered by the SES identity {identity}")
-    recipients = ask_list("Allowed recipient emails (comma-separated)", EMAIL)
+    recipients = ask_list("Allowed recipient emails", EMAIL, "comma-separated")
     # In the SES sandbox, SES also authorizes ses:SendEmail against the identity
     # that verified each recipient, so those identities must be policy resources.
     sandbox = ask_list(
-        "SES sandbox recipient identities (comma-separated verified domains or emails; "
-        "leave blank with production access)", IDENTITY, required=False)
+        "SES sandbox recipient identities", IDENTITY,
+        "comma-separated verified domains or emails; leave blank with production access", required=False)
 
     identities = [identity] + [i for i in sandbox if i.lower() != identity.lower()]
     for address in recipients:
@@ -72,7 +89,8 @@ def main():
 
     trust_text = (INFRA / "trust-policy.example.json").read_text(encoding="utf-8")
     for token, value in (("<account-id>", account), ("<tenant-id>", tenant),
-                         ("<application-id>", app), ("<managed-identity-client-id>", client), ("<managed-identity-subject>", subject)):
+                         ("<application-id>", app), ("<managed-identity-client-id>", client),
+                         ("<managed-identity-principal-id>", principal)):
         trust_text = trust_text.replace(token, value)
     trust = json.loads(trust_text)
     ses = json.loads((INFRA / "ses-policy.example.json").read_text(encoding="utf-8"))

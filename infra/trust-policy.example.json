@@ -11,7 +11,7 @@
         "StringEquals": {
           "login.microsoftonline.com/<tenant-id>/v2.0:aud": "<managed-identity-client-id>",
           "login.microsoftonline.com/<tenant-id>/v2.0:oaud": "<application-id>",
-          "login.microsoftonline.com/<tenant-id>/v2.0:sub": "<managed-identity-subject>"
+          "login.microsoftonline.com/<tenant-id>/v2.0:sub": "<managed-identity-principal-id>"
         }
       }
     }
