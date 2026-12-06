@@ -10,7 +10,7 @@ using Microsoft.Extensions.Logging;
 
 namespace AzureFunctions.SesOidc;
 
-public sealed class SendEmail(SesEmailSender sender, SesSettings settings, ILogger<SendEmail> logger)
+public sealed class SendEmail(IEmailSender sender, SesSettings settings, ILogger<SendEmail> logger)
 {
     private const int MaxBodyBytes = 16 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -67,16 +67,20 @@ public sealed class SendEmail(SesEmailSender sender, SesSettings settings, ILogg
             return await Respond(req, HttpStatusCode.Accepted,
                 new { status = "accepted", messageId }, ct);
         }
-        catch (AuthenticationFailedException)
+        catch (AuthenticationFailedException ex)
         {
-            logger.LogWarning("Managed identity token acquisition failed.");
+            // Log only the type: Azure.Identity messages can include endpoint, tenant and application details.
+            logger.LogWarning("Managed identity token acquisition failed. Exception type: {Type}.", ex.GetType().Name);
             return await Respond(req, HttpStatusCode.BadGateway, new { error = "Email service unavailable." }, ct);
         }
         catch (AmazonServiceException ex)
         {
             // Do not log raw exception text, message bodies, addresses, or credentials.
-            logger.LogWarning("AWS request failed. Service exception type: {Type}; status: {Status}.",
-                ex.GetType().Name, (int)ex.StatusCode);
+            // ErrorCode (for example AccessDenied or InvalidIdentityToken) and RequestId are safe to log
+            // and identify the failing STS or SES check.
+            logger.LogWarning(
+                "AWS request failed. Service exception type: {Type}; error code: {ErrorCode}; status: {Status}; request ID: {RequestId}.",
+                ex.GetType().Name, ex.ErrorCode, (int)ex.StatusCode, ex.RequestId);
             return await Respond(req, HttpStatusCode.BadGateway, new { error = "Email service request failed." }, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
